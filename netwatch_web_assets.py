@@ -455,8 +455,21 @@ function renderOSINT(){
   });
   return s+"</table>";
 }
+function renderVpn(){
+  const v=D.vpn||{};let s=`<div class="section-title">VPN</div>`;
+  if(v.busy){s+=`<div style="color:var(--yellow)">… ${esc(v.busy)}</div>`}
+  else if(v.current){const c=v.current;
+    s+=`<div style="color:var(--green);font-weight:700">● ${esc(c.name)} <span style="color:var(--dim);font-weight:400">(${esc(c.type)})</span> — public IP ${esc(c.public||"?")}</div>`}
+  else{s+=`<div style="color:var(--dim)">○ not connected</div>`}
+  s+=`<div style="margin:6px 0">Kill switch: ${v.killswitch?'<b style="color:var(--green)">ON</b>':'<span style="color:var(--dim)">off</span>'}`
+    +` &nbsp; Servers: ${esc(v.servers||0)} &nbsp; Auto-rotate: ${v.auto?esc(Math.round(v.auto/60))+" min":'<span style="color:var(--dim)">off</span>'}</div>`;
+  (v.warnings||[]).forEach(w=>{s+=`<div style="color:var(--red)">! ${esc(w)}</div>`});
+  if(v.last_error){s+=`<div style="color:var(--red)">last error: ${esc(v.last_error)}</div>`}
+  s+=`<div style="color:var(--dim);margin:6px 0 14px">Changes (up, down, next, kill switch) run on the NetWatch console only. Here: <span style="color:var(--green)">vpn</span>, <span style="color:var(--green)">vpn list</span>, <span style="color:var(--green)">vpn check</span>.</div>`;
+  return s;
+}
 function renderProxy(){
-  let s="";
+  let s=renderVpn();
   if(D.proxy_active){s+=`<div style="color:var(--green);font-weight:700;margin-bottom:12px">PROXY ACTIVE</div>`}
   else{s+=`<div style="color:var(--dim);margin-bottom:12px">Proxy not active. Use <span style="color:var(--green)">proxy add socks5 127.0.0.1:9050</span> to configure.</div>`}
   return s;
@@ -716,7 +729,15 @@ function renderHelp(){
   s+=`<div style="${D2};margin-top:8px">Lists: hosts, attackers, arp, nmap, watchlist, tracked, blocked</div>`;
   s+=`<div style="${S}">Proxy / Tor</div><table><tr><th style="width:180px">Command</th><th>Description</th></tr>`;
   [["proxy add &lt;type&gt; &lt;h:p&gt;","Add proxy (socks4/socks5/http)"],["proxy list","Show configured proxies"],
-   ["proxy test [n]","Test proxy connection"],["proxy start","Start Tor circuits"],["proxy rotate","Toggle rotation"]
+   ["proxy test [n]","Test proxy connection"],["proxy start","Start Tor circuits"],["proxy rotate","Toggle rotation"],
+   ["proxy chain [type]","Write a proxychains file from your proxies"],["proxy chain test","Test that chain"]
+  ].forEach(([c,d])=>{s+=`<tr><td style="${C}">${c}</td><td>${d}</td></tr>`});
+  s+=`</table>`;
+  s+=`<div style="${S}">VPN</div><table><tr><th style="width:180px">Command</th><th>Description</th></tr>`;
+  [["vpn","Status: server, public IP, kill switch"],["vpn list","Servers in the book"],
+   ["vpn check","Leak check: public IPv4/IPv6 + DNS route"],
+   ["vpn up / down / next","Connect, disconnect, rotate (NetWatch console only)"],
+   ["vpn killswitch on|off","Block traffic outside the VPN (console only)"],["vpn auto &lt;min&gt;","Timed rotation (Pro, console only)"]
   ].forEach(([c,d])=>{s+=`<tr><td style="${C}">${c}</td><td>${d}</td></tr>`});
   s+=`</table>`;
   s+=`<div style="${S}">Mesh Radio</div><table><tr><th style="width:180px">Command</th><th>Description</th></tr>`;
@@ -908,6 +929,7 @@ function updateHeader(){
   const svcs=[
     ["SNIFF",true],["TSHARK",(D.protocols||[]).length>0],
     ["TCPDUMP",D.tcpdump_active],["NMAP",D.nmap_running],["TOR",D.proxy_active],
+    ["VPN",!!(D.vpn&&D.vpn.current)],["KILLSW",!!(D.vpn&&D.vpn.killswitch)],
     ["MESH",D.mesh_connected]
   ];
   $("#svc-bar").innerHTML=svcs.map(([n,on])=>`<span class="svc ${on?"on":n==="NMAP"?"warn":"off"}">${n}</span>`).join("");

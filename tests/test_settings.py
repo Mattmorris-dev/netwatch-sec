@@ -48,6 +48,8 @@ class TestValidate:
         ("NETWATCH_MESH_TIMEOUT", "20", "20"),
         ("NETWATCH_MESH_PORT", "/dev/ttyACM0", "/dev/ttyACM0"),
         ("NETWATCH_WHITELIST", "198.51.100.7, 203.0.113.", "198.51.100.7, 203.0.113."),
+        ("NETWATCH_VPN_LAN", " 192.168.1.7/24, fd00::/8 ", "192.168.1.0/24,fd00::/8"),
+        ("NETWATCH_VPN_LAN", "10.0.0.0/8 100.64.0.0/10", "10.0.0.0/8,100.64.0.0/10"),
     ])
     def test_good(self, key, value, want):
         assert ns.validate(key, value) == (True, want)
@@ -60,6 +62,9 @@ class TestValidate:
         ("NETWATCH_MESH_PORT", "/etc/passwd"), ("NETWATCH_MESH_PORT", "/dev/sda"),
         ("NETWATCH_WHITELIST", "$(id)"), ("NETWATCH_WHITELIST", ""), ("NETWATCH_TOKEN", "abcdefgh12345"),
         ("NETWATCH_NVD_API_KEY", None),
+        ("NETWATCH_VPN_LAN", "8.8.8.0/24"), ("NETWATCH_VPN_LAN", "0.0.0.0/0"), ("NETWATCH_VPN_LAN", "10.0.0.0/7"),
+        ("NETWATCH_VPN_LAN", "192.168.1.0/24;id"), ("NETWATCH_VPN_LAN", "192.168.1.0/33"),
+        ("NETWATCH_VPN_LAN", ", ,"),
     ])
     def test_bad(self, key, value):
         assert ns.validate(key, value)[0] is False

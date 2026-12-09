@@ -1,7 +1,10 @@
 #!/bin/bash
 # NetWatch launcher — just run: sudo netwatch
 #   --fixed-token : use persistent token instead of random
-NETWATCH="./netwatch.py"
+#   sudo netwatch <sub-command> ... (config, vpn, license, ...) runs only that command
+# netwatch.py next to this script, also when it is started through a symlink
+# (/usr/local/bin/netwatch) from another directory.
+NETWATCH="$(dirname "$(readlink -f "$0")")/netwatch.py"
 IFACE="${1:-wlan0}"
 # Set NETWATCH_FIXED_TOKEN in your environment (e.g., ~/.bashrc) — never commit it
 FIXED_TOKEN="${NETWATCH_FIXED_TOKEN:-}"
@@ -23,6 +26,14 @@ if [ "$EUID" -ne 0 ] && [ "$IS_TERMUX" -ne 1 ]; then
         echo "[!] Not root and sudo not available — running in passive mode (honeypots + web only)." >&2
     fi
 fi
+
+# Sub-commands run on their own and keep all their arguments: no token, and no
+# port clean-up below (that would kill a NetWatch that is running). Keep this
+# list the same as _CLI_SUBCOMMANDS in netwatch.py (a test checks it).
+case "${1:-}" in
+    activate|register|license|status|collector|ask|cam|join|users|report|audit|compliance|mfa|apikey|apikeys|sso|config|vpn|--version|-V|version)
+        exec python3 "$NETWATCH" "$@" ;;
+esac
 
 # Token: random by default, fixed with --fixed-token
 if [[ " $* " == *" --fixed-token "* ]]; then
