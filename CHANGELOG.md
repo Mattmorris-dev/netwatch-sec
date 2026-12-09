@@ -2,6 +2,37 @@
 
 All notable changes to NetWatch are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- **`vpn`** — VPN server book (WireGuard, OpenVPN, NetworkManager), `vpn up`,
+  `vpn down`, `vpn next` (the next server, skipping servers that fail), and a
+  leak check after every connect: public IPv4 and IPv6 against your normal
+  addresses, and the route to each DNS server.
+- **`vpn killswitch on|off`** — only VPN traffic can leave, for IPv4 and
+  IPv6. Inbound services (SSH, honeypots, dashboard) keep working; connections
+  opened before the switch are cut; DNS to the LAN is blocked unless
+  `allow-dns`. Adding or removing a server rebuilds the rules with no gap.
+  It stays on after NetWatch exits: `sudo netwatch vpn reset` removes it.
+- **`netwatch vpn ...`** from a shell, without the app.
+- **`proxy chain [type] [len]`** writes `proxychains.conf` (strict, dynamic,
+  random, round_robin) from the proxy list; `proxy chain test` checks it.
+- Setting `vpn-lan`: the LAN ranges the kill switch keeps open.
+- Pro: `vpn auto <minutes>` rotates on a timer with ±20 % jitter.
+
+### Security
+- VPN config files are used only when they are plain files owned by root or
+  by you that nobody else can write (wg-quick and openvpn run their hook
+  commands as root), and NetWatch warns when a config runs commands.
+- VPN changes cannot be made from the web dashboard or GraphQL.
+
+### Fixed
+- `sudo netwatch <sub-command>` through the source launcher
+  (`netwatch-start.sh`) lost its arguments, killed the ports of a running
+  NetWatch first, and worked only from the repo folder. Sub-commands now go
+  straight to NetWatch with all their arguments, from any folder.
+- `python3 netwatch.py <sub-command>` now exits with the sub-command's code.
+
 ## 1.6.2 - 2026-11-15
 
 ### Security

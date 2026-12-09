@@ -105,6 +105,7 @@ pip3 install -r requirements.txt
 pip3 install graphene flask-graphql    # GraphQL API at :9090/graphql
 pip3 install meshtastic                # LoRa mesh radio alerts
 sudo apt install -y speedtest-cli      # `speed` command
+sudo apt install -y wireguard-tools openvpn   # `vpn` (either one, for the servers you use)
 
 # Install launcher system-wide
 chmod +x netwatch-start.sh
@@ -208,6 +209,7 @@ From the shell, use the same user that starts NetWatch: `sudo netwatch config se
 | `ipinfo-token` | [IPinfo Lite](https://ipinfo.io/lite) token (free). Geo lookups then use HTTPS and **commercial use is allowed with attribution**. It gives country and ASN only: no city, ISP detail or proxy flags. |
 | `ipapi-key` | ip-api.com paid key: HTTPS and full detail. Used before `ipinfo-token` when both are set. |
 | `mesh-port`, `mesh-timeout` | Serial device of the Meshtastic radio, and seconds to wait for its config. |
+| `vpn-lan` | Private LAN ranges the VPN kill switch keeps open: `192.168.1.0/24,fd00::/8`. Unset, it uses this machine's own LAN. |
 | `http-port`, `telnet-port`, `ftp-port`, `rtsp-port`, `retention-days` | Honeypot ports and log retention (restart to apply). |
 
 With no `ipinfo-token` and no `ipapi-key`, geo lookups use the free ip-api.com endpoint: plain HTTP, 45 requests a minute, **non-commercial use only**.
@@ -469,7 +471,36 @@ Use `@N` to reference IPs by index: `scan @3` scans the 3rd IP in the current li
 proxy add socks5 127.0.0.1:9050    proxy list
 proxy test                         proxy rotate
 proxy start                        proxy stop
+proxy chain [strict|dynamic|random|round_robin] [len]    write proxychains.conf from the list
+proxy chain test                   send one request through that chain (needs proxychains4)
 ```
+
+The chain file is `proxychains.conf` in the config directory (mode 0600). Use it with `proxychains4 -f <file> <command>`. Host names are resolved when the file is written, because proxychains needs numeric addresses. `https` proxies are left out: proxychains cannot use them.
+
+### VPN
+
+Keep a book of VPN servers, switch between them, check for leaks, and block every connection that does not go through the VPN.
+
+```
+vpn add <name> wireguard /etc/wireguard/wg0.conf     vpn list
+vpn add <name> openvpn /etc/openvpn/client/x.ovpn   vpn rm <name|n>
+vpn add <name> nmcli <NetworkManager connection>
+vpn up <name|n>        connect, then check for leaks     vpn down
+vpn next               the next server; skips servers that fail
+vpn check              public IPv4 + IPv6, and the route to your DNS servers
+vpn killswitch on [cidr ...] [allow-dns]             vpn killswitch off
+vpn reset              emergency: kill switch off + VPN down
+vpn auto <minutes>|off rotate on a timer, with jitter (Pro)
+```
+
+- **Needs root** for WireGuard, OpenVPN and the kill switch (`nmcli` servers can run without it). Install `wireguard-tools` or `openvpn`.
+- **Config files are checked before use.** wg-quick and openvpn run `PostUp` / `up` commands from the file as root, so a file is used only if it is a plain file (not a link) owned by root or by you that nobody else can write. NetWatch shows a warning when a file runs commands.
+- **Leak check** after each connect: your public IPv4 and IPv6 are compared with the addresses you had without the VPN, and the route to each DNS server must use the tunnel.
+- **Kill switch** (`iptables` and `ip6tables`, chain `NETWATCH-VPN`): only the tunnel, the VPN server addresses, loopback, DHCP / IPv6 neighbour discovery and your LAN ranges are allowed out. Replies to connections that other machines open to this one still work (SSH, the honeypots, the web dashboard on the LAN). Connections this machine opened **before** the switch went on are cut, so they cannot continue outside the VPN. DNS to the LAN is blocked unless you add `allow-dns` (your VPN config must then set a DNS server). Changing the server list rebuilds the rules without a gap.
+- **The kill switch stays on when NetWatch exits.** Without a VPN you then have no internet. Remove it with `vpn killswitch off`, or from a shell: `sudo netwatch vpn reset`.
+- It covers this machine's own traffic, not traffic it forwards for Docker containers, VMs or other devices.
+- **From the web dashboard** you can read `vpn`, `vpn list` and `vpn check`. Changes run on the NetWatch console only: a wrong move could cut the remote session (a Cloudflare tunnel is an outbound connection).
+- From a shell: `sudo netwatch vpn ...` runs the same commands without the app.
 
 ### Mesh Radio
 
@@ -523,7 +554,7 @@ mutation { runCommand(cmd: "geo 8.8.8.8") { output } }
 
 ```bash
 python3 -m pytest tests/ -q
-# 2749 tests, ~90s on a Pi 5
+# 2881 tests, ~90s on a Pi 5
 ```
 
 Lint (CI threshold `--fail-under=9.0`):
@@ -549,6 +580,7 @@ pylint $(git ls-files '*.py') --fail-under=9.0
 - GraphQL query complexity limited (depth 7, aliases 10, length 4000)
 - Web API rate limiting: 20 cmd/min, 3 expensive/min per IP
 - CIDR max /20 on web scan commands
+- VPN configs used only when root- or user-owned and not writable by others; VPN changes are console-only, never from the web
 
 ## Requirements
 
@@ -599,6 +631,8 @@ unlocks these; without one it simply keeps running as Free.
 | | Free | Pro | Business | Enterprise |
 |---|---|---|---|---|
 | Honeypots · capture · replay · dashboards | ✓ | ✓ | ✓ | ✓ |
+| VPN book · connect/next with failover · leak check · kill switch · proxy chains | ✓ | ✓ | ✓ | ✓ |
+| Timed VPN rotation with jitter (`vpn auto`) | | ✓ | ✓ | ✓ |
 | Apiary fleet (multi-node aggregation) | | ✓ | ✓ | ✓ |
 | Threat intel enrichment · MITRE ATT&CK · IP watchlist | | ✓ | ✓ | ✓ |
 | `ask` — natural-language queries over your intel | | ✓ | ✓ | ✓ |

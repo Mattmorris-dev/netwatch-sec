@@ -29,6 +29,17 @@ def test_docker_image_copies_every_module():
     assert missing == [], f"Dockerfile COPY is missing: {missing}"
 
 
+def test_launcher_passes_every_subcommand_through():
+    """`sudo netwatch vpn reset` through netwatch-start.sh must reach netwatch.py
+    with all its arguments, and must not run the launcher's port clean-up."""
+    text = _read("netwatch-start.sh")
+    match = re.search(r'^\s+([A-Za-z|-]+)\)\n\s+exec python3 "\$NETWATCH" "\$@" ;;', text, re.M)
+    assert match, "sub-command case missing from netwatch-start.sh"
+    assert set(match.group(1).split("|")) == set(netwatch._CLI_SUBCOMMANDS)
+    assert text.index("exec python3 \"$NETWATCH\" \"$@\"") < text.index("fuser -k")
+    assert 'readlink -f "$0"' in text
+
+
 def test_version_is_the_same_everywhere():
     pyproject = re.search(r'^version = "([^"]+)"', _read("pyproject.toml"), re.M).group(1)
     changelog = re.search(r"^## (\d+\.\d+\.\d+)", _read("CHANGELOG.md"), re.M).group(1)

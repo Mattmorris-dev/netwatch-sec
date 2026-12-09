@@ -116,6 +116,7 @@ def _config_path(name):
 # use `sudo -E`; the file makes a setting stick. See: config set <name> <value>
 import netwatch_settings  # noqa: E402  pylint: disable=wrong-import-position
 _SETTINGS_REJECTED = netwatch_settings.load(_config_path("settings.env"))[1]
+import netwatch_vpn  # noqa: E402  pylint: disable=wrong-import-position
 
 
 # Honeypot listener ports — overridable via env so deployments can move to
@@ -311,7 +312,7 @@ def pro_active_modules():
     return [n for n in ("mitre", "webhooks", "threatintel", "siem", "autoblock",
                         "geo_block", "reports", "fleet", "collector", "analytics",
                         "gateway", "personality", "ask", "camera",
-                        "enterprise_auth", "sso_oidc")
+                        "enterprise_auth", "sso_oidc", "vpn_autorotate")
             if _pro_sub(n) is not None]
 
 # ─── Colors ──────────────────────────────────────────────
@@ -3721,6 +3722,18 @@ _HELP_SECTIONS = [
         ("proxy add <t> <h:p>", "Add proxy"), ("proxy rm <n>", "Remove proxy"),
         ("proxy list", "Show all"), ("proxy test [n]", "Test proxy"),
         ("proxy rotate", "Toggle rotation"), ("proxy start", "Boot Tor circuits"),
+        ("proxy chain [type] [len]", "Write a proxychains file (strict/dynamic/random/round_robin)"),
+        ("proxy chain test", "Send one request through that chain"),
+    ]),
+    ("VPN", None, [
+        ("vpn", "Status: server, public IP, kill switch"), ("vpn list", "Servers in the book"),
+        ("vpn add <name> <type> <cfg>", "Add a server: wireguard/openvpn + config file, or nmcli + connection"),
+        ("vpn rm <name|n>", "Remove a server"), ("vpn up <name|n>", "Connect, then check for leaks"),
+        ("vpn down", "Disconnect"), ("vpn next", "Rotate to the next server (skips failing ones)"),
+        ("vpn check", "Leak check: public IPv4/IPv6 + DNS route"),
+        ("vpn killswitch on [cidr..]", "Block all traffic outside the VPN, IPv4 + IPv6"),
+        ("vpn killswitch off", "Remove the kill switch"), ("vpn reset", "Emergency: kill switch off + VPN down"),
+        ("vpn auto <min>|off", "Rotate on a timer (Pro)"),
     ]),
     ("Mesh Radio", None, [
         ("mesh connect [port]", "Connect or reconnect the radio"), ("mesh disconnect", "Release the radio"),
@@ -4045,7 +4058,7 @@ def handle_command(cmd):
         "subnet": (1, _disp_subnet), "pcap": (1, _disp_pcap),
         "blockall": (1, _disp_blockall), "tag": (1, _disp_tag), "note": (1, _disp_note),
         "watch": (1, _disp_watch), "mesh": (1, _disp_mesh), "config": (1, _disp_config), "ifinfo": (1, _disp_ifinfo),
-        "proxy": (1, _disp_proxy), "replay": (1, _disp_replay),
+        "proxy": (1, _disp_proxy), "replay": (1, _disp_replay), "vpn": (1, _disp_vpn),
         "doctor": (1, _disp_doctor), "deps": (1, _disp_doctor), "check": (1, _disp_doctor),
         "expose": (1, _disp_expose), "checkme": (1, _disp_expose),
         "alert": (1, _disp_alerts),  # note: "alerts" (plural) is a TAB name
@@ -6768,6 +6781,16 @@ def _disp_proxy(parts):
                 else:
                     add_console(f"  {RED}o {p['label']}{RESET} -> FAILED")
         threading.Thread(target=_test_all, daemon=True).start()
+    elif sub == "chain":
+        def _chain():
+            try:
+                _proxy_chain(parts[2:], add_console)
+            except netwatch_vpn.VpnError as exc:
+                add_console(f"  {RED}proxy chain: {exc}{RESET}")
+        if parts[2:3] and parts[2].lower() == "test":
+            threading.Thread(target=_chain, daemon=True).start()
+        else:
+            _chain()
     else:
         threading.Thread(target=_cmd_proxy, args=(sub,), daemon=True).start()
 
@@ -7325,6 +7348,429 @@ def _cmd_proxy(sub):
             add_console(f"  {DIM}To proxy: proxy start, then relaunch with PROXY=1{RESET}")
 
 
+# ─── VPN rotation, kill switch, proxy chains ─────────────────────────────
+# Free: server book, connect / disconnect / next (with failover), leak check,
+# kill switch (IPv4 + IPv6), proxychains files. Pro: timed rotation
+# (netwatch_pro.vpn_autorotate). All system work is in netwatch_vpn.
+_vpn_ctl = None
+_vpn_ctl_lock = threading.Lock()
+# Sub-commands that wait on the network or run system commands: the console
+# runs them in a thread so the screen keeps drawing.
+_VPN_SLOW = {"up", "connect", "down", "disconnect", "next", "rotate", "check",
+             "killswitch", "ks", "reset"}
+# Sub-commands that change routes, the firewall or the server book stay on the
+# local console. From the web, a mistake could cut the remote session (a
+# Cloudflare tunnel is an outbound connection) with no way back in.
+_VPN_WEB_BLOCKED = ("add", "rm", "remove", "up", "connect", "down", "disconnect", "next",
+                    "rotate", "killswitch", "ks", "reset", "auto")
+_VPN_USAGE = [
+    "vpn                         status",
+    "vpn list                    servers in the book",
+    "vpn add <name> wireguard <config.conf>   |   vpn add <name> openvpn <file.ovpn>",
+    "vpn add <name> nmcli <NetworkManager connection name>",
+    "vpn rm <name|n>             remove a server",
+    "vpn up <name|n>             connect, then check for leaks",
+    "vpn down                    disconnect",
+    "vpn next                    connect to the next server (skips servers that fail)",
+    "vpn check                   leak check: public IPv4 + IPv6, DNS route",
+    "vpn killswitch on [cidr..] [allow-dns]   block all traffic outside the VPN",
+    "vpn killswitch off          remove the kill switch",
+    "vpn reset                   emergency: kill switch off + VPN down",
+    "vpn auto <minutes>|off      rotate on a timer (Pro)",
+]
+
+
+def _vpn_fetch(url):
+    """Body of a small HTTPS GET to a what-is-my-IP service, or None. Always
+    direct (no HTTP(S)_PROXY): the point is where THIS machine's traffic exits."""
+    import urllib.request
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={"User-Agent": f"NetWatch/{VERSION}"})
+        with opener.open(req, timeout=6) as resp:
+            return resp.read(128).decode("ascii", "replace")
+    except Exception:
+        return None
+
+
+def _vpn_controller():
+    global _vpn_ctl
+    with _vpn_ctl_lock:
+        if _vpn_ctl is None:
+            _vpn_ctl = netwatch_vpn.VpnController(
+                _config_path("vpn.json"), _config_path("vpn_state.json"),
+                fetch=_vpn_fetch, log=lambda msg: add_console(f"  {DIM}{msg}{RESET}"))
+        return _vpn_ctl
+
+
+def _vpn_auto_status():
+    """Pro auto-rotation status if that module is ALREADY loaded, else None.
+    Imports nothing, so the screen and /api/state can call it every frame."""
+    mod = _pro_submods.get("vpn_autorotate")
+    if mod is None:
+        return None
+    try:
+        return mod.status()
+    except Exception:
+        return None
+
+
+def _vpn_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _vpn_status_lines():
+    """Status block for the console, the proxy tab and `netwatch vpn`.
+    Cached state only: runs no command."""
+    st = _vpn_controller().status()
+    cur = st.get("current")
+    lines = []
+    if st.get("busy"):
+        lines.append(f"{BOLD}{MAGENTA}  VPN{RESET}  {YELLOW}… {st['busy']}{RESET}")
+    elif cur:
+        age = _vpn_age(time.time() - cur["since"]) if cur.get("since") else "?"
+        ip = cur.get("public_v4") or cur.get("public_v6") or "?"
+        tunnel = f"  {DIM}tunnel{RESET} {cur['iface']}" if cur.get("iface") else ""
+        lines.append(f"{BOLD}{MAGENTA}  VPN{RESET}  {GREEN}● {cur['name']}{RESET} ({cur['type']})  "
+                     f"{DIM}up{RESET} {age}  {DIM}public IP{RESET} {ip}{tunnel}")
+    else:
+        lines.append(f"{BOLD}{MAGENTA}  VPN{RESET}  {DIM}○ not connected{RESET}")
+    ks = {True: f"{GREEN}ON{RESET}", None: f"{YELLOW}unknown (check needs root){RESET}"}.get(
+        st.get("killswitch"), f"{DIM}off{RESET}")
+    auto = _vpn_auto_status()
+    auto_txt = (f"{GREEN}every {int(auto.get('interval', 0)) // 60} min{RESET}"
+                if auto and auto.get("running") else f"{DIM}off{RESET}")
+    lines.append(f"  Kill switch: {ks}   Servers: {st.get('servers', 0)}   Auto-rotate: {auto_txt}")
+    for warning in st.get("warnings") or []:
+        lines.append(f"  {RED}! {warning}{RESET}")
+    if st.get("last_error"):
+        lines.append(f"  {RED}last error: {st['last_error'][:240]}{RESET}")
+    if not st.get("servers"):
+        lines.append(f"  {DIM}Add a server: vpn add <name> wireguard /etc/wireguard/wg0.conf{RESET}")
+    return lines
+
+
+def _vpn_snapshot():
+    """VPN state for /api/state (cached, no commands)."""
+    if _vpn_ctl is None:
+        return {"current": None, "killswitch": False, "servers": 0, "busy": "",
+                "warnings": [], "last_error": "", "auto": None}
+    st = _vpn_ctl.status()
+    cur = st.get("current")
+    auto = _vpn_auto_status()
+    return {
+        "current": ({"name": cur["name"], "type": cur["type"], "since": cur.get("since"),
+                     "public": cur.get("public_v4") or cur.get("public_v6")} if cur else None),
+        "killswitch": bool(st.get("killswitch")), "servers": st.get("servers", 0),
+        "busy": st.get("busy", ""), "warnings": list(st.get("warnings") or [])[:6],
+        "last_error": (st.get("last_error") or "")[:300],
+        "auto": int(auto.get("interval", 0)) if auto and auto.get("running") else None,
+    }
+
+
+def _vpn_lan(args):
+    """LAN ranges for the kill switch: command line, else the vpn-lan
+    setting, else this machine's own LAN. Returns (networks, where from)."""
+    text = " ".join(a for a in args if a.lower() not in ("allow-dns", "lan-dns"))
+    source = "command line"
+    if not text:
+        text, source = os.environ.get("NETWATCH_VPN_LAN", ""), "vpn-lan setting"
+    if not text:
+        text, source = (_default_cidr() or ""), "this LAN"
+    return netwatch_vpn.parse_lan(text), source
+
+
+def _vpn_needs_root(out, what="This"):
+    if IS_ROOT:
+        return False
+    out(f"  {RED}{what} needs root (it changes routes and the firewall). Run NetWatch with sudo.{RESET}")
+    return True
+
+
+def _vpn_report(st, out):
+    cur = st.get("current") or {}
+    ip = cur.get("public_v4") or cur.get("public_v6") or "?"
+    out(f"  {GREEN}Connected: {cur.get('name')} ({cur.get('type')}) — public IP {ip}"
+        + (f", tunnel {cur['iface']}" if cur.get("iface") else "") + f"{RESET}")
+    for warning in st.get("warnings") or []:
+        out(f"  {RED}! {warning}{RESET}")
+    if not st.get("warnings"):
+        out(f"  {GREEN}Leak check passed (IPv4, IPv6, DNS route).{RESET}")
+
+
+def _vpn_list(ctl, out):
+    servers = ctl.book.servers()
+    if not servers:
+        out(f"  {DIM}No VPN servers. Add one: vpn add <name> wireguard /etc/wireguard/wg0.conf{RESET}")
+        return
+    current = (ctl.status().get("current") or {}).get("name")
+    out(f"{MAGENTA}VPN servers ({len(servers)}):{RESET}")
+    for i, server in enumerate(servers, 1):
+        mark = f"{GREEN}●{RESET}" if server["name"] == current else " "
+        target = server.get("config") or server.get("connection", "")
+        out(f"  {mark} {i:>2}. {server['name']:<16} {server['type']:<10} {DIM}{target}{RESET}")
+
+
+def _vpn_auto(ctl, args, out, actor):
+    if not tier_at_least("pro"):
+        out(f"  {YELLOW}Timed VPN rotation is a Pro feature.{RESET}")
+        out(f"  {PRO_UPGRADE_HINT}")
+        return
+    mod = _pro_sub("vpn_autorotate")
+    if mod is None:
+        out(f"  {RED}Pro add-on not installed, or too old for vpn auto (pip install -U netwatch-pro).{RESET}")
+        return
+    arg = args[0].lower() if args else ""
+    if arg in ("off", "stop", "0"):
+        mod.stop()
+        out(f"  {YELLOW}Auto-rotate off.{RESET}")
+        audit_emit("vpn.auto", {"minutes": 0}, actor)
+    elif arg.isdigit():
+        if any(s["type"] != "nmcli" for s in ctl.book.servers()) and _vpn_needs_root(out, "Auto-rotate"):
+            return
+        try:
+            info = mod.start(ctl, int(arg) * 60, log=lambda msg: add_console(f"  {DIM}{msg}{RESET}"))
+        except Exception as exc:             # bad interval, or the license check
+            out(f"  {RED}vpn auto: {exc}{RESET}")
+            return
+        out(f"  {GREEN}Auto-rotate every {int(info['interval']) // 60} min "
+            f"(±{int(info.get('jitter', 0) * 100)}%), while NetWatch runs and a VPN is connected.{RESET}")
+        audit_emit("vpn.auto", {"minutes": int(info["interval"]) // 60}, actor)
+    else:
+        info = mod.status() or {}
+        if info.get("running"):
+            nxt = info.get("next_at")
+            when = f", next in {_vpn_age(nxt - time.time())}" if nxt else ""
+            out(f"  Auto-rotate: every {int(info['interval']) // 60} min{when}, "
+                f"{info.get('rotations', 0)} done")
+        else:
+            out(f"  Auto-rotate: off   {DIM}(vpn auto <minutes>){RESET}")
+
+
+def _vpn_run(parts, out, actor="local"):
+    """Run one `vpn ...` command; `out` gets one line at a time. Used by the
+    console (slow sub-commands in a thread) and by `netwatch vpn ...`."""
+    sub = parts[1].lower() if len(parts) > 1 else "status"
+    args = parts[2:]
+    ctl = _vpn_controller()
+    busy = ctl.status().get("busy")
+    if busy and sub in _VPN_SLOW and sub != "check":
+        out(f"  {YELLOW}VPN is busy ({busy}). Try again in a moment.{RESET}")
+        return
+    try:
+        if sub in ("status", "show"):
+            for line in _vpn_status_lines():
+                out(line)
+        elif sub in ("list", "ls"):
+            _vpn_list(ctl, out)
+        elif sub == "add":
+            if len(args) < 3:
+                out(f"  {YELLOW}Usage: vpn add <name> wireguard|openvpn <config path>"
+                    f"   or   vpn add <name> nmcli <connection name>{RESET}")
+                return
+            kind = args[1].lower()
+            target = " ".join(args[2:]) if kind == "nmcli" else args[2]
+            entry, warnings = ctl.add_server(args[0], kind, target)
+            out(f"  {GREEN}Added {entry['name']} ({entry['type']}).{RESET}")
+            for warning in warnings:
+                out(f"  {YELLOW}! {warning}{RESET}")
+            audit_emit("vpn.add", {"name": entry["name"], "type": entry["type"]}, actor)
+        elif sub in ("rm", "remove"):
+            if not args:
+                out(f"  {YELLOW}Usage: vpn rm <name|number>{RESET}")
+                return
+            removed = ctl.remove_server(args[0])
+            out(f"  {YELLOW}Removed {removed['name']}.{RESET}")
+            audit_emit("vpn.rm", {"name": removed["name"]}, actor)
+        elif sub in ("up", "connect"):
+            if not args:
+                out(f"  {YELLOW}Usage: vpn up <name|number>   (see: vpn list){RESET}")
+                return
+            entry = ctl.book.find(args[0])
+            if entry is None:
+                raise netwatch_vpn.VpnError(f"no server '{args[0]}' in the book (see: vpn list)")
+            if entry["type"] != "nmcli" and _vpn_needs_root(out, "Connecting"):
+                return
+            out(f"  {CYAN}Connecting to {entry['name']}...{RESET}")
+            _vpn_report(ctl.connect(args[0]), out)
+            audit_emit("vpn.up", {"name": entry["name"]}, actor)
+        elif sub in ("down", "disconnect"):
+            cur = ctl.status().get("current")
+            if not cur:
+                out(f"  {DIM}No VPN connected.{RESET}")
+                return
+            if cur["type"] != "nmcli" and _vpn_needs_root(out, "Disconnecting"):
+                return
+            ctl.disconnect()
+            msg = f"  {YELLOW}Disconnected from {cur['name']}.{RESET}"
+            if ctl.status().get("killswitch"):
+                msg += f" {DIM}Kill switch is ON: no internet until you connect again.{RESET}"
+            out(msg)
+            audit_emit("vpn.down", {"name": cur["name"]}, actor)
+        elif sub in ("next", "rotate"):
+            if any(s["type"] != "nmcli" for s in ctl.book.servers()) and _vpn_needs_root(out, "Rotating"):
+                return
+            out(f"  {CYAN}Rotating to the next server...{RESET}")
+            st = ctl.rotate()
+            _vpn_report(st, out)
+            audit_emit("vpn.rotate", {"name": (st.get("current") or {}).get("name")}, actor)
+        elif sub == "check":
+            out(f"  {CYAN}Checking for leaks...{RESET}")
+            res = ctl.check()
+            out(f"  Public IPv4: {res['public_v4'] or 'none'}   IPv6: {res['public_v6'] or 'none'}")
+            for warning in res["warnings"]:
+                out(f"  {RED}! {warning}{RESET}")
+            if not ctl.status().get("current"):
+                out(f"  {DIM}No VPN connected: this is your normal connection.{RESET}")
+            elif not res["warnings"]:
+                out(f"  {GREEN}No leaks found.{RESET}")
+        elif sub in ("killswitch", "ks"):
+            mode = args[0].lower() if args else ""
+            if mode == "on":
+                if _vpn_needs_root(out, "The kill switch"):
+                    return
+                lan, source = _vpn_lan(args[1:])
+                allow_dns = any(a.lower() in ("allow-dns", "lan-dns") for a in args[1:])
+                warnings = ctl.killswitch_on(lan, allow_dns)
+                nets = ", ".join(str(n) for n in lan) or "none"
+                out(f"  {GREEN}Kill switch ON: only VPN traffic can leave (IPv4 + IPv6).{RESET}")
+                out(f"  {DIM}LAN kept open ({source}): {nets}"
+                    f"{'  ·  LAN DNS allowed' if allow_dns else '  ·  DNS to the LAN blocked'}{RESET}")
+                out(f"  {DIM}Stays on after NetWatch exits. Undo: vpn killswitch off  "
+                    f"(or from a shell: sudo netwatch vpn reset){RESET}")
+                for warning in warnings:
+                    out(f"  {YELLOW}! {warning}{RESET}")
+                audit_emit("vpn.killswitch", {"on": True, "lan": nets, "allow_dns": allow_dns}, actor)
+            elif mode == "off":
+                if _vpn_needs_root(out, "The kill switch"):
+                    return
+                ctl.killswitch_off()
+                out(f"  {YELLOW}Kill switch OFF: traffic can leave without the VPN.{RESET}")
+                audit_emit("vpn.killswitch", {"on": False}, actor)
+            else:
+                on = ctl.status().get("killswitch")
+                out(f"  Kill switch: {GREEN + 'ON' if on else DIM + 'off'}{RESET}   "
+                    f"{DIM}(vpn killswitch on [cidr ...] [allow-dns] | off){RESET}")
+        elif sub == "reset":
+            if _vpn_needs_root(out, "Reset"):
+                return
+            ctl.refresh()
+            had = ctl.disconnect()
+            ctl.killswitch_off()
+            out(f"  {YELLOW}Reset: kill switch removed"
+                + (f", {had['name']} disconnected" if had else "") + f". Normal internet.{RESET}")
+            audit_emit("vpn.reset", {}, actor)
+        elif sub == "auto":
+            if actor == "cli":
+                out(f"  {YELLOW}vpn auto runs inside the NetWatch app (it rotates while NetWatch runs).{RESET}")
+                return
+            _vpn_auto(ctl, args, out, actor)
+        elif sub in ("help", "?"):
+            for line in _VPN_USAGE:
+                out(f"  {line}")
+        else:
+            out(f"  {RED}Unknown: vpn {sub}{RESET}")
+            for line in _VPN_USAGE:
+                out(f"  {DIM}{line}{RESET}")
+    except netwatch_vpn.VpnError as exc:
+        out(f"  {RED}vpn {sub}: {exc}{RESET}")
+    except Exception as exc:
+        out(f"  {RED}vpn {sub} failed: {type(exc).__name__}: {str(exc)[:200]}{RESET}")
+
+
+def _disp_vpn(parts):
+    sub = parts[1].lower() if len(parts) > 1 else "status"
+    if sub in _VPN_SLOW:
+        threading.Thread(target=_vpn_run, args=(parts, add_console, "local"), daemon=True).start()
+    else:
+        _vpn_run(parts, add_console, "local")
+
+
+def _vpn_cli(argv):
+    """`netwatch vpn ...` from a shell. Runs in the foreground, so it also
+    works when the app is not running (for example: sudo netwatch vpn reset)."""
+    tty_out = sys.stdout.isatty()
+    lines = []
+
+    def out(line):
+        lines.append(line)
+        print(line if tty_out else _ansi_strip(line), flush=True)
+
+    ctl = _vpn_controller()
+    ctl.log = out
+    sub = argv[1].lower() if len(argv) > 1 else "status"
+    if sub in ("status", "show"):
+        ctl.refresh()          # a fresh process: look at the system first
+    _vpn_run(["vpn"] + argv[1:], out, "cli")
+    return 1 if any(RED in line for line in lines) else 0
+
+
+def _vpn_startup_refresh():
+    """At start-up, find a VPN or kill switch left from an earlier run (only
+    if the VPN feature was ever used), so status is right from the start."""
+    if not (os.path.exists(_config_path("vpn.json")) or os.path.exists(_config_path("vpn_state.json"))):
+        return
+    try:
+        _vpn_controller().refresh()
+    except Exception:
+        pass
+
+
+def _vpn_exit_note():
+    """Printed when NetWatch exits: a kill switch or VPN keeps running."""
+    if _vpn_ctl is None:
+        return
+    st = _vpn_ctl.status()
+    if st.get("killswitch"):
+        print(f"{YELLOW}[!] VPN kill switch is still ON: traffic outside the VPN stays blocked. "
+              f"Remove it: sudo netwatch vpn reset{RESET}")
+    name = (st.get("current") or {}).get("name")
+    if name:
+        print(f"{DIM}[*] VPN {name} is still connected (sudo netwatch vpn down to disconnect).{RESET}")
+
+
+def _proxy_chain(args, out):
+    """`proxy chain [type] [length]` writes proxychains.conf from the proxy
+    list; `proxy chain test` sends one request through it."""
+    path = _config_path("proxychains.conf")
+    if args and args[0].lower() == "test":
+        exe = shutil.which("proxychains4") or shutil.which("proxychains")
+        if not exe:
+            out(f"  {RED}proxychains4 is not installed (apt install proxychains4).{RESET}")
+            return
+        if not os.path.isfile(path):
+            out(f"  {YELLOW}No chain file yet. Build it first: proxy chain [strict|dynamic|random|round_robin]{RESET}")
+            return
+        probe = ("import urllib.request as u;"
+                 "print(u.urlopen('https://api.ipify.org', timeout=20).read(64).decode())")
+        out(f"  {CYAN}Testing the chain ({path})...{RESET}")
+        try:
+            res = subprocess.run([exe, "-q", "-f", path, sys.executable, "-I", "-c", probe],
+                                 capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            out(f"  {RED}Chain test: no answer in 60 s.{RESET}")
+            return
+        ip = (res.stdout or "").strip().splitlines()[-1:] or [""]
+        if res.returncode == 0 and netwatch_vpn._clean_ip(ip[0]):
+            out(f"  {GREEN}Chain works: the internet sees {ip[0]}{RESET}")
+        else:
+            err = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or [f"exit {res.returncode}"]
+            out(f"  {RED}Chain test failed: {err[0][:200]}{RESET}")
+        return
+    chain_type = args[0].lower() if args else "strict"
+    length = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    text, warnings = netwatch_vpn.build_proxychains(list(proxy_pool), chain_type, chain_len=length)
+    netwatch_vpn.write_text_private(path, text)
+    hops = text.split("[ProxyList]", 1)[1].strip().count("\n") + 1
+    out(f"  {GREEN}Wrote {path} ({chain_type} chain, {hops} hop{'s' if hops != 1 else ''}).{RESET}")
+    for warning in warnings:
+        out(f"  {YELLOW}! {warning}{RESET}")
+    out(f"  {DIM}Use it: proxychains4 -f {path} <command>   ·   test: proxy chain test{RESET}")
+
+
 # -- CONSOLE UI - Interactive Terminal
 
 def _tab_bar(cols, active=None):
@@ -7506,7 +7952,7 @@ def _section_alerts(limit=5):
 
 
 def _section_proxy(max_lines=20):
-    lines = []
+    lines = _vpn_status_lines() + [""]
     proxy_on = os.environ.get("PROXYCHAINS_CONF_FILE") or "proxychains" in os.environ.get("LD_PRELOAD", "")
     conf = os.environ.get("PROXYCHAINS_CONF_FILE", "")
     has_custom = len(proxy_pool) > 0
@@ -9213,6 +9659,7 @@ def _state_snapshot():
         "mesh_nodes": len(mesh_nodes),
         "threat_dist": threat_dist,
         "hive_joined": _hive_status()["joined"],
+        "vpn": _vpn_snapshot(),
     }
 
 @web_app.route("/")
@@ -9381,7 +9828,7 @@ _WEB_SAFE_CMDS = {
     "speed", "ifinfo", "help", "cve",
     "block", "unblock", "pcap", "track", "untrack", "conns", "sniff",
     "trackdns", "tracking", "stealth", "clear", "export",
-    "join", "compliance", "audit", "cam", "cameras",
+    "join", "compliance", "audit", "cam", "cameras", "vpn",
 }
 
 # RBAC (Business): minimum role per web command. Anything not listed is
@@ -9392,14 +9839,15 @@ _CMD_MIN_ROLE = {c: "operator" for c in (
     "block", "unblock", "blockall", "pcap", "track", "untrack", "sniff",
     "trackdns", "stealth", "tag", "note", "watch", "clear", "export",
     "proxy", "report", "join", "scanall", "geoall", "whoisall", "reconall",
-    "sweep", "mesh", "expose", "compliance", "audit", "cve",
+    "sweep", "mesh", "expose", "compliance", "audit", "cve", "vpn",
 )}
 
 # Subcommands that stay on the LOCAL console even for an operator. Archiving the
 # audit trail is exactly the move someone covering their tracks would make, and
 # the trail records that operator's own actions — so it must not be reachable
 # through the web console or the GraphQL API, only from the box itself.
-_WEB_BLOCKED_SUBCMDS = {("audit", "rebaseline")}
+# VPN changes too: see _VPN_WEB_BLOCKED (a wrong move could cut the remote session).
+_WEB_BLOCKED_SUBCMDS = {("audit", "rebaseline")} | {("vpn", sub) for sub in _VPN_WEB_BLOCKED}
 
 
 def _web_blocked_sub(parts):
@@ -10185,6 +10633,8 @@ def _cli_subcommand(argv):
     if cmd in ("--version", "-V", "version"):
         print(f"netwatch {VERSION}  (tier: {current_tier()})")
         return 0
+    if cmd == "vpn":
+        return _vpn_cli(argv)
     if cmd == "config":
         lines = _config_lines(argv)
         for line in lines:
@@ -10518,7 +10968,7 @@ def _cli_subcommand(argv):
 
 _CLI_SUBCOMMANDS = ("activate", "register", "license", "status", "collector",
                     "ask", "cam", "join", "users", "report", "audit", "compliance",
-                    "mfa", "apikey", "apikeys", "sso", "config",
+                    "mfa", "apikey", "apikeys", "sso", "config", "vpn",
                     "--version", "-V", "version")
 
 
@@ -10680,6 +11130,8 @@ def main():
     _APP_RUNNING = True
     _maybe_start_camera_sentry()
     _maybe_autostart_shipper()
+    threading.Thread(target=_vpn_startup_refresh, daemon=True).start()
+    atexit.register(_vpn_exit_note)
 
     # Meshtastic mesh radio
     if _HAS_MESH:
@@ -11005,4 +11457,4 @@ def main():
         shutdown(None, None)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

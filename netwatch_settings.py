@@ -12,6 +12,7 @@ on purpose: they stay explicit, on the command line.
 
 No NetWatch imports: the module is loaded before anything else is configured.
 """
+import ipaddress
 import os
 import re
 import stat
@@ -32,6 +33,7 @@ SETTINGS = {
     "telnet-port":    ("NETWATCH_TELNET_PORT",   "port", "Telnet honeypot port (restart to apply)"),
     "ftp-port":       ("NETWATCH_FTP_PORT",      "port", "FTP honeypot port (restart to apply)"),
     "rtsp-port":      ("NETWATCH_RTSP_PORT",     "port", "RTSP honeypot port (restart to apply)"),
+    "vpn-lan":        ("NETWATCH_VPN_LAN",       "cidrlist", "LAN ranges the VPN kill switch keeps open (comma list)"),
 }
 _BY_ENV = {env: name for name, (env, _kind, _desc) in SETTINGS.items()}
 NEEDS_RESTART = {"NETWATCH_HTTP_PORT", "NETWATCH_TELNET_PORT", "NETWATCH_FTP_PORT",
@@ -39,6 +41,8 @@ NEEDS_RESTART = {"NETWATCH_HTTP_PORT", "NETWATCH_TELNET_PORT", "NETWATCH_FTP_POR
 
 _SECRET_RE = re.compile(r"^[A-Za-z0-9._~+/=\-]{8,200}$")
 _IPLIST_RE = re.compile(r"^[0-9A-Fa-f:., ]{1,%d}$" % MAX_VALUE_CHARS)
+_CIDRLIST_RE = re.compile(r"^[0-9A-Fa-f:.,/ ]{1,%d}$" % MAX_VALUE_CHARS)
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _DEVICE_RE = re.compile(r"^/dev/(tty[A-Za-z]+[0-9]{0,3}|serial/by-(id|path)/[A-Za-z0-9._:\-]{1,120})$")
 
 
@@ -76,6 +80,8 @@ def validate(env_key, value):
         return (True, value) if _SECRET_RE.match(value) else (False, "expected 8-200 letters, digits or . _ - ~ + / =")
     if kind == "iplist":
         return (True, value) if _IPLIST_RE.match(value) else (False, "expected IP addresses separated by commas")
+    if kind == "cidrlist":
+        return _validate_cidrlist(value)
     if kind == "device":
         return (True, value) if _DEVICE_RE.match(value) else (False, "expected a serial device, for example /dev/ttyACM0")
     if kind == "port" or kind.startswith("int:"):
@@ -84,6 +90,27 @@ def validate(env_key, value):
             return False, f"expected a number from {low} to {high}"
         return True, str(int(value))
     return False, "unknown kind"
+
+
+def _validate_cidrlist(value):
+    """Private network ranges only: the kill switch must never be told to let
+    traffic to the internet pass outside the VPN."""
+    usage = "expected private network ranges separated by commas, for example 192.168.1.0/24"
+    if not _CIDRLIST_RE.match(value):
+        return False, usage
+    nets = []
+    for item in re.split(r"[,\s]+", value):
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            return False, usage
+        private = net.is_private or net.is_link_local or (net.version == 4 and net.subnet_of(_CGNAT))
+        if not private or net.prefixlen < (8 if net.version == 4 else 7):
+            return False, f"{item} is not a private LAN range"
+        nets.append(str(net))
+    return (True, ",".join(nets)) if nets else (False, usage)
 
 
 def read_file(path):
